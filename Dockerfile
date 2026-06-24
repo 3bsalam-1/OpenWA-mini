@@ -51,6 +51,13 @@ RUN apt-get update && apt-get install -y \
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 
+# Fix Debian Chromium 149+ crashpad handler: it requires --database but Chromium
+# doesn't pass it. Replace the binary with a wrapper that injects --database.
+RUN cp /usr/lib/chromium/chrome_crashpad_handler /usr/lib/chromium/chrome_crashpad_handler.real && \
+    printf '#!/bin/bash\nexec /usr/lib/chromium/chrome_crashpad_handler.real --database=/tmp/crashpad_db "$@"\n' \
+      > /usr/lib/chromium/chrome_crashpad_handler && \
+    chmod +x /usr/lib/chromium/chrome_crashpad_handler
+
 RUN groupadd -r openwa-mini && useradd -r -g openwa-mini openwa-mini
 
 WORKDIR /app
@@ -58,8 +65,8 @@ WORKDIR /app
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 
-RUN mkdir -p ./data/sessions && \
-    chown -R openwa-mini:openwa-mini /app
+RUN mkdir -p ./data/sessions /tmp/crashpad_db && \
+    chown -R openwa-mini:openwa-mini /app /tmp/crashpad_db
 
 USER openwa-mini
 

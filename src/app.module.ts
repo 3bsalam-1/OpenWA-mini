@@ -28,7 +28,7 @@ import { PluginsModule } from './core/plugins';
         type: 'sqlite' as const,
         database: configService.get<string>('database.database', './data/main.sqlite'),
         entities: [__dirname + '/modules/auth/**/*.entity{.ts,.js}'],
-        synchronize: true,
+        synchronize: configService.get<boolean>('database.synchronize', true),
         logging: configService.get<boolean>('database.logging', false),
       }),
     }),

@@ -1,6 +1,6 @@
-import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import {
   MessageBatch,
@@ -13,7 +13,7 @@ import { SendBulkMessageDto } from './dto/bulk-message.dto';
 import { SessionService } from '../session/session.service';
 
 @Injectable()
-export class BulkMessageService {
+export class BulkMessageService implements OnModuleInit {
   private readonly logger = new Logger(BulkMessageService.name);
   private readonly processingBatches = new Map<string, boolean>();
 
@@ -22,6 +22,26 @@ export class BulkMessageService {
     private readonly batchRepository: Repository<MessageBatch>,
     private readonly sessionService: SessionService,
   ) {}
+
+  // In-progress batches are tracked only in memory, so a restart leaves any
+  // PENDING/PROCESSING batch orphaned (never resumed). Fail them on startup so
+  // they don't hang forever; callers can resubmit. Failing (vs resuming) avoids
+  // re-sending messages that already went out before the restart.
+  async onModuleInit(): Promise<void> {
+    const stuck = await this.batchRepository.find({
+      where: { status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) },
+    });
+    if (stuck.length === 0) return;
+
+    for (const batch of stuck) {
+      batch.progress.failed += batch.progress.pending;
+      batch.progress.pending = 0;
+      batch.status = BatchStatus.FAILED;
+      batch.completedAt = new Date();
+    }
+    await this.batchRepository.save(stuck);
+    this.logger.warn(`Failed ${stuck.length} batch(es) interrupted by restart`, { action: 'batch_startup_reset' });
+  }
 
   async createBatch(sessionId: string, dto: SendBulkMessageDto): Promise<MessageBatch> {
     const engine = this.sessionService.getEngine(sessionId);

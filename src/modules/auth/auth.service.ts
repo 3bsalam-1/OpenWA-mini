@@ -203,9 +203,24 @@ export class AuthService implements OnModuleInit {
       }
     }
 
-    apiKey.lastUsedAt = new Date();
+    // Track usage off the critical path: a fire-and-forget atomic update avoids
+    // blocking the request and prevents the lost-update race that `save()` had
+    // (read-modify-write on usageCount). The auth DB is always SQLite, so the
+    // raw `usageCount + 1` expression is portable here.
+    const now = new Date();
+    apiKey.lastUsedAt = now;
     apiKey.usageCount += 1;
-    await this.apiKeyRepository.save(apiKey);
+    void this.apiKeyRepository
+      .createQueryBuilder()
+      .update(ApiKey)
+      .set({ lastUsedAt: now, usageCount: () => 'usageCount + 1' })
+      .where('id = :id', { id: apiKey.id })
+      .execute()
+      .catch((error: unknown) =>
+        this.logger.warn('Failed to record API key usage', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
 
     return apiKey;
   }

@@ -6,6 +6,7 @@ import { SessionService } from './session.service';
 import { Session, SessionStatus } from './entities/session.entity';
 import { EngineFactory } from '../../engine/engine.factory';
 import { HookManager } from '../../core/hooks';
+import { EngineStatus, EngineEventCallbacks } from '../../engine/interfaces/whatsapp-engine.interface';
 
 function createMockSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -32,6 +33,7 @@ describe('SessionService', () => {
   let engineFactory: jest.Mocked<Partial<EngineFactory>>;
   let hookManager: jest.Mocked<Partial<HookManager>>;
   let mockEngine: Record<string, jest.Mock>;
+  let capturedCallbacks: EngineEventCallbacks;
 
   beforeEach(async () => {
     repository = {
@@ -55,10 +57,14 @@ describe('SessionService', () => {
     };
 
     mockEngine = {
-      initialize: jest.fn().mockResolvedValue(undefined),
+      initialize: jest.fn().mockImplementation((cb: EngineEventCallbacks) => {
+        capturedCallbacks = cb;
+        return Promise.resolve();
+      }),
       destroy: jest.fn().mockResolvedValue(undefined),
       disconnect: jest.fn().mockResolvedValue(undefined),
       getQRCode: jest.fn().mockReturnValue(null),
+      getQRCodeImage: jest.fn().mockResolvedValue(null),
     };
 
     engineFactory = {
@@ -287,6 +293,42 @@ describe('SessionService', () => {
     });
   });
 
+  // ── getQRImage ────────────────────────────────────────────────────
+
+  describe('getQRImage', () => {
+    it('should throw BadRequestException if engine not started', async () => {
+      const session = createMockSession();
+      (repository.findOne as jest.Mock).mockResolvedValue(session);
+
+      await expect(service.getQRImage('sess-uuid-1')).rejects.toThrow(BadRequestException);
+    });
+
+    it('should return a PNG buffer from the engine', async () => {
+      const session = createMockSession({ status: SessionStatus.QR_READY });
+      (repository.findOne as jest.Mock).mockResolvedValue(session);
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+      mockEngine.getQRCodeImage.mockResolvedValue(png);
+
+      const result = await service.getQRImage('sess-uuid-1');
+
+      expect(result).toBe(png);
+    });
+
+    it('should throw if session is READY (already authenticated)', async () => {
+      const session = createMockSession({ status: SessionStatus.READY });
+      (repository.findOne as jest.Mock).mockResolvedValue(session);
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      mockEngine.getQRCodeImage.mockResolvedValue(null);
+
+      await expect(service.getQRImage('sess-uuid-1')).rejects.toThrow('already authenticated');
+    });
+  });
+
   // ── getStats ──────────────────────────────────────────────────────
 
   describe('getStats', () => {
@@ -346,6 +388,8 @@ describe('SessionService', () => {
 
   describe('onModuleInit', () => {
     it('should reset active sessions to DISCONNECTED on startup', async () => {
+      const session = createMockSession();
+      (repository.find as jest.Mock).mockResolvedValue([session]);
       (repository.update as jest.Mock).mockResolvedValue({ affected: 3 });
 
       await service.onModuleInit();
@@ -369,6 +413,41 @@ describe('SessionService', () => {
 
       expect(mockEngine.destroy).toHaveBeenCalled();
       expect(service.getActiveCount()).toBe(0);
+    });
+  });
+
+  // ── settle timeout (stuck-session watchdog) ───────────────────────
+
+  describe('settle timeout', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('fails and destroys a session stuck in authenticating', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING); // arms the watchdog
+      (repository.update as jest.Mock).mockClear();
+
+      await jest.advanceTimersByTimeAsync(90_000);
+
+      expect(mockEngine.destroy).toHaveBeenCalled();
+      expect(repository.update).toHaveBeenCalledWith('sess-uuid-1', { status: SessionStatus.FAILED });
+    });
+
+    it('does not fail a session parked at qr_ready (waiting for scan)', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING);
+      capturedCallbacks.onStateChanged?.(EngineStatus.QR_READY); // settled — clears the watchdog
+      mockEngine.destroy.mockClear();
+
+      await jest.advanceTimersByTimeAsync(90_000);
+
+      expect(mockEngine.destroy).not.toHaveBeenCalled();
     });
   });
 });

@@ -68,8 +68,12 @@ uploads/
 
 # AI Agents
 .agent/
+.agents/
 .claude/
 docs/plans/
+docs/superpowers/
+skills-lock.json
+qr.png
 CLAUDE.md
 _docs/
 OpenWA-Mini-Project-Report.docx

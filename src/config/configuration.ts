@@ -5,7 +5,10 @@ export default () => ({
   database: {
     type: 'sqlite' as const,
     database: './data/main.sqlite',
-    synchronize: true,
+    // Schema auto-sync is ON by default — the auth DB ships no migrations, so the
+    // api_keys table is created via synchronize. Set MAIN_DATABASE_SYNCHRONIZE=false
+    // only if you manage this schema yourself.
+    synchronize: process.env.MAIN_DATABASE_SYNCHRONIZE !== 'false',
     logging: process.env.DATABASE_LOGGING === 'true',
   },
 

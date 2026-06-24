@@ -75,7 +75,10 @@ export class MessageService {
     sessionId: string,
     options: GetMessagesOptions = {},
   ): Promise<{ messages: Message[]; total: number }> {
-    const { chatId, limit = 50, offset = 0 } = options;
+    const { chatId } = options;
+    // Clamp to a sane window so a caller can't request an unbounded page.
+    const limit = Math.min(Math.max(Number(options.limit) || 50, 1), 200);
+    const offset = Math.max(Number(options.offset) || 0, 0);
 
     const query = this.messageRepository
       .createQueryBuilder('message')

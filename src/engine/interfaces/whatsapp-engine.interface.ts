@@ -46,6 +46,8 @@ export interface IWhatsAppEngine {
   // Status
   getStatus(): EngineStatus;
   getQRCode(): string | null;
+  /** QR code rendered as a PNG image buffer, or null if no QR is pending. */
+  getQRCodeImage(): Promise<Buffer | null>;
   getPhoneNumber(): string | null;
   getPushName(): string | null;
 

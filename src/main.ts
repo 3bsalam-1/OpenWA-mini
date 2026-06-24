@@ -132,10 +132,12 @@ async function bootstrap() {
   const config = new DocumentBuilder()
     .setTitle('OpenWA Mini API')
     .setDescription('Open Source WhatsApp API Gateway - Free, Self-Hosted HTTP API')
-    .setVersion('0.0.1')
+    .setVersion('1.0.0')
     .addApiKey({ type: 'apiKey', name: 'X-API-Key', in: 'header' }, 'X-API-Key')
+    .addBearerAuth()
     .addTag('sessions', 'WhatsApp session management')
     .addTag('messages', 'Send and manage messages')
+    .addTag('auth', 'API key management')
     .addTag('health', 'Health check endpoints')
     .build();
 

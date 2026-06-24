@@ -28,6 +28,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
 
   private engines: Map<string, IWhatsAppEngine> = new Map();
   private reconnectStates: Map<string, ReconnectState> = new Map();
+  // Watchdog timers that fail a session if it hangs in a transient state
+  // (e.g. whatsapp-web.js stuck on the "authenticating"/loading screen).
+  private settleTimers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly settleTimeoutMs = parseInt(process.env.SESSION_SETTLE_TIMEOUT_MS || '90000', 10);
 
   constructor(
     @InjectRepository(Session, 'data')
@@ -46,6 +50,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
       SessionStatus.AUTHENTICATING,
     ];
 
+    const previouslyActive = await this.sessionRepository.find({
+      where: { status: In(activeStatuses) },
+    });
+
     const result = await this.sessionRepository.update(
       { status: In(activeStatuses) },
       { status: SessionStatus.DISCONNECTED },
@@ -56,6 +64,21 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
         action: 'startup_reset',
         affected: result.affected,
       });
+
+      for (const session of previouslyActive) {
+        this.logger.log(`Auto-starting session: ${session.name}`, {
+          sessionId: session.id,
+          action: 'auto_start',
+        });
+        try {
+          await this.start(session.id);
+        } catch (error) {
+          this.logger.error(`Failed to auto-start session: ${session.name}`, (error as Error).message, {
+            sessionId: session.id,
+            action: 'auto_start_failed',
+          });
+        }
+      }
     }
   }
 
@@ -75,6 +98,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
       }
     }
     this.reconnectStates.clear();
+
+    for (const timer of this.settleTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.settleTimers.clear();
   }
 
   async create(dto: CreateSessionDto): Promise<Session> {
@@ -185,6 +213,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
     });
     this.engines.set(id, engine);
 
+    // Set INITIALIZING *before* initialize(): whatsapp-web.js resolves initialize()
+    // right after emitting the QR, so setting it afterwards would overwrite the
+    // qr_ready (or later) status that the engine callbacks set during startup.
+    await this.updateStatus(id, SessionStatus.INITIALIZING);
+
     await engine.initialize({
       onQRCode: (): void => {
         this.logger.log('QR code generated', { sessionId: id, action: 'qr_generated' });
@@ -237,12 +270,60 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
         };
         const newStatus = statusMap[engineState];
         if (newStatus) {
+          // Arm the watchdog while transient; clear it once settled. QR_READY is
+          // "settled" (legitimately waiting for the user to scan), so it does not
+          // count as stuck.
+          if (newStatus === SessionStatus.INITIALIZING || newStatus === SessionStatus.AUTHENTICATING) {
+            this.armSettleTimer(id);
+          } else {
+            this.clearSettleTimer(id);
+          }
           void this.updateStatus(id, newStatus);
         }
       },
     });
+  }
 
-    await this.updateStatus(id, SessionStatus.INITIALIZING);
+  private armSettleTimer(id: string): void {
+    this.clearSettleTimer(id);
+    this.settleTimers.set(
+      id,
+      setTimeout(() => {
+        void this.handleStuckSession(id);
+      }, this.settleTimeoutMs),
+    );
+  }
+
+  private clearSettleTimer(id: string): void {
+    const timer = this.settleTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.settleTimers.delete(id);
+    }
+  }
+
+  // Fail a session that never finished initializing/authenticating. Without this,
+  // a whatsapp-web.js loading hang pins a Chromium forever and (with auto-start)
+  // re-hangs on every restart. Marking it FAILED frees the engine and stops the
+  // auto-start loop (FAILED sessions are not auto-started).
+  private async handleStuckSession(id: string): Promise<void> {
+    this.settleTimers.delete(id);
+    this.logger.error(
+      `Session stuck initializing/authenticating for ${Math.round(this.settleTimeoutMs / 1000)}s — marking failed`,
+      undefined,
+      { sessionId: id, action: 'settle_timeout' },
+    );
+    this.cancelReconnect(id);
+    const engine = this.engines.get(id);
+    if (engine) {
+      try {
+        await engine.destroy();
+      } catch (error) {
+        this.logger.warn('Engine destroy failed during settle-timeout cleanup', { error: String(error) });
+      }
+      this.engines.delete(id);
+    }
+    await this.updateStatus(id, SessionStatus.FAILED);
   }
 
   private scheduleReconnect(id: string, session: Session): void {
@@ -296,6 +377,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
       state.timer = null;
     }
     this.reconnectStates.delete(id);
+    this.clearSettleTimer(id);
   }
 
   async stop(id: string): Promise<Session> {
@@ -332,6 +414,26 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
     }
 
     return { qrCode, status: session.status };
+  }
+
+  async getQRImage(id: string): Promise<Buffer> {
+    const session = await this.findOne(id);
+    const engine = this.engines.get(id);
+
+    if (!engine) {
+      throw new BadRequestException('Session is not started. Call POST /sessions/:id/start first.');
+    }
+
+    const image = await engine.getQRCodeImage();
+
+    if (!image) {
+      if (session.status === SessionStatus.READY) {
+        throw new BadRequestException('Session is already authenticated, no QR code needed');
+      }
+      throw new BadRequestException('QR code is not ready yet. Please wait...');
+    }
+
+    return image;
   }
 
   getEngine(id: string): IWhatsAppEngine | undefined {

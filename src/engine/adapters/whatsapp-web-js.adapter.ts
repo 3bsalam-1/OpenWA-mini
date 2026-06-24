@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import { Client, LocalAuth } from 'whatsapp-web.js';
 import * as qrcode from 'qrcode';
 import * as path from 'path';
+import * as fs from 'fs';
 import {
   IWhatsAppEngine,
   EngineStatus,
@@ -28,6 +29,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   private client: Client | null = null;
   private status: EngineStatus = EngineStatus.DISCONNECTED;
   private qrCode: string | null = null;
+  private qrCodeRaw: string | null = null;
   private phoneNumber: string | null = null;
   private pushName: string | null = null;
   private callbacks: EngineEventCallbacks = {};
@@ -71,11 +73,30 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         },
       });
 
+      this.clearStaleChromiumLocks();
       this.setupEventHandlers();
       await this.client.initialize();
     } catch (error) {
       this.setStatus(EngineStatus.FAILED);
       throw error;
+    }
+  }
+
+  /**
+   * Remove Chromium's Singleton lock files from the persisted LocalAuth profile.
+   * On container restart these stale locks (left by the previous container's
+   * Chromium) make a new launch fail with "profile appears to be in use",
+   * which blocks session restore and would force a re-scan after every redeploy.
+   * Safe to delete here: no Chromium is using this profile yet.
+   */
+  private clearStaleChromiumLocks(): void {
+    const profileDir = path.join(path.resolve(this.config.sessionDataPath), `session-${this.config.sessionId}`);
+    for (const lockFile of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+      try {
+        fs.rmSync(path.join(profileDir, lockFile), { force: true });
+      } catch (error) {
+        this.logger.warn(`Could not remove stale Chromium lock ${lockFile}`, String(error));
+      }
     }
   }
 
@@ -85,6 +106,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     // eslint-disable-next-line @typescript-eslint/no-misused-promises
     this.client.on('qr', async (qr: string) => {
       try {
+        this.qrCodeRaw = qr;
         this.qrCode = await qrcode.toDataURL(qr);
         this.setStatus(EngineStatus.QR_READY);
         this.callbacks.onQRCode?.(this.qrCode);
@@ -96,6 +118,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     this.client.on('authenticated', () => {
       this.setStatus(EngineStatus.AUTHENTICATING);
       this.qrCode = null;
+      this.qrCodeRaw = null;
     });
 
     this.client.on('ready', () => {
@@ -195,6 +218,15 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
 
   getQRCode(): string | null {
     return this.qrCode;
+  }
+
+  async getQRCodeImage(): Promise<Buffer | null> {
+    if (!this.qrCodeRaw) {
+      return null;
+    }
+    // Render the PNG directly from the raw QR payload instead of decoding the
+    // data URL — avoids a fragile string round-trip and guarantees valid bytes.
+    return qrcode.toBuffer(this.qrCodeRaw, { type: 'png', width: 320, margin: 2 });
   }
 
   getPhoneNumber(): string | null {

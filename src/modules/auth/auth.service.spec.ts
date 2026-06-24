@@ -40,6 +40,13 @@ describe('AuthService', () => {
       create: jest.fn(),
       save: jest.fn(),
       remove: jest.fn(),
+      // Chainable stub for the non-blocking usage-tracking update in validateApiKey.
+      createQueryBuilder: jest.fn().mockReturnValue({
+        update: jest.fn().mockReturnThis(),
+        set: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        execute: jest.fn().mockResolvedValue({ affected: 1 }),
+      }),
     };
 
     const module: TestingModule = await Test.createTestingModule({

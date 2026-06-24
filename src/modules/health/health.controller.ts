@@ -1,18 +1,22 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
+import { InjectDataSource } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { Public } from '../auth/decorators/auth.decorators';
 
-interface HealthCheckResult {
-  status: 'ok' | 'error';
-  info?: Record<string, unknown>;
-  error?: Record<string, unknown>;
-  details?: Record<string, unknown>;
+interface DbCheck {
+  status: 'up' | 'down';
 }
 
 @ApiTags('health')
 @Controller('health')
 @Public()
 export class HealthController {
+  constructor(
+    @InjectDataSource('main') private readonly mainDataSource: DataSource,
+    @InjectDataSource('data') private readonly dataDataSource: DataSource,
+  ) {}
+
   @Get()
   @ApiOperation({ summary: 'Basic health check' })
   @ApiResponse({ status: 200, description: 'Application is healthy' })
@@ -31,18 +35,30 @@ export class HealthController {
   }
 
   @Get('ready')
-  @ApiOperation({ summary: 'Readiness probe for Kubernetes' })
-  @ApiResponse({
-    status: 200,
-    description: 'Application is ready to accept traffic',
-  })
-  readiness(): HealthCheckResult {
-    // In the future, check database connection, Redis, etc.
-    return {
-      status: 'ok',
-      details: {
-        database: { status: 'up' },
-      },
+  @ApiOperation({ summary: 'Readiness probe — verifies database connectivity' })
+  @ApiResponse({ status: 200, description: 'Application is ready to accept traffic' })
+  @ApiResponse({ status: 503, description: 'A required dependency (database) is unavailable' })
+  async readiness(): Promise<{ status: string; details: Record<string, DbCheck> }> {
+    const details: Record<string, DbCheck> = {
+      main: await this.ping(this.mainDataSource),
+      data: await this.ping(this.dataDataSource),
     };
+
+    const healthy = Object.values(details).every(d => d.status === 'up');
+    if (!healthy) {
+      // 503 so load balancers / k8s actually stop routing traffic here.
+      throw new ServiceUnavailableException({ status: 'error', details });
+    }
+
+    return { status: 'ok', details };
+  }
+
+  private async ping(dataSource: DataSource): Promise<DbCheck> {
+    try {
+      await dataSource.query('SELECT 1');
+      return { status: 'up' };
+    } catch {
+      return { status: 'down' };
+    }
   }
 }
