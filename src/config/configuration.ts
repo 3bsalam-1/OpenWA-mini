@@ -35,6 +35,22 @@ export default () => ({
     sessionDataPath: process.env.SESSION_DATA_PATH || './data/sessions',
   },
 
+  // Human-like typing simulation.
+  // OFF by default: enabling it adds latency to every send, and this gateway's
+  // primary use case is OTP delivery.
+  typing: {
+    enabled: process.env.TYPING_SIMULATION_ENABLED === 'true',
+    wpm: parseInt(process.env.TYPING_WPM || '45', 10),
+    minMs: parseInt(process.env.TYPING_MIN_MS || '700', 10),
+    // Total budget for one send: pre-delay + every chunk.
+    maxMs: parseInt(process.env.TYPING_MAX_MS || '12000', 10),
+    preDelayMs: parseInt(process.env.TYPING_PRE_DELAY_MS || '800', 10),
+    jitter: parseFloat(process.env.TYPING_JITTER || '0.15'),
+    markSeen: process.env.TYPING_MARK_SEEN === 'true',
+    chunk: process.env.TYPING_CHUNK_ENABLED === 'true',
+    chunkMaxChars: parseInt(process.env.TYPING_CHUNK_MAX_CHARS || '280', 10),
+  },
+
   // API configuration
   api: {
     rateLimit: {

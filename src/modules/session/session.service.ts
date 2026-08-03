@@ -31,6 +31,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
   // Watchdog timers that fail a session if it hangs in a transient state
   // (e.g. whatsapp-web.js stuck on the "authenticating"/loading screen).
   private settleTimers: Map<string, NodeJS.Timeout> = new Map();
+  /** Settle retries consumed per session; reset whenever a session settles. */
+  private readonly settleRetries: Map<string, number> = new Map();
+  private static readonly MAX_SETTLE_RETRIES = 1;
   private readonly settleTimeoutMs = parseInt(process.env.SESSION_SETTLE_TIMEOUT_MS || '90000', 10);
 
   constructor(
@@ -103,6 +106,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
       clearTimeout(timer);
     }
     this.settleTimers.clear();
+    this.settleRetries.clear();
   }
 
   async create(dto: CreateSessionDto): Promise<Session> {
@@ -276,7 +280,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
           if (newStatus === SessionStatus.INITIALIZING || newStatus === SessionStatus.AUTHENTICATING) {
             this.armSettleTimer(id);
           } else {
+            // Settled (ready / qr_ready / disconnected): stop the watchdog and
+            // restore the retry budget for any future stall.
             this.clearSettleTimer(id);
+            this.settleRetries.delete(id);
           }
           void this.updateStatus(id, newStatus);
         }
@@ -308,12 +315,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
   // auto-start loop (FAILED sessions are not auto-started).
   private async handleStuckSession(id: string): Promise<void> {
     this.settleTimers.delete(id);
-    this.logger.error(
-      `Session stuck initializing/authenticating for ${Math.round(this.settleTimeoutMs / 1000)}s — marking failed`,
-      undefined,
-      { sessionId: id, action: 'settle_timeout' },
-    );
-    this.cancelReconnect(id);
+    const seconds = Math.round(this.settleTimeoutMs / 1000);
+
+    // Tear the stalled engine down first either way — its Chromium is wedged.
     const engine = this.engines.get(id);
     if (engine) {
       try {
@@ -323,6 +327,33 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
       }
       this.engines.delete(id);
     }
+
+    // A stalled restore very often succeeds on a second attempt, and failing
+    // costs the operator a physical QR re-scan. Retry before writing it off.
+    const attempts = (this.settleRetries.get(id) ?? 0) + 1;
+    if (attempts <= SessionService.MAX_SETTLE_RETRIES) {
+      this.settleRetries.set(id, attempts);
+      this.logger.warn(`Session stuck for ${seconds}s — retrying initialization (attempt ${attempts})`, {
+        sessionId: id,
+        action: 'settle_retry',
+        attempt: attempts,
+      });
+      try {
+        const session = await this.findOne(id);
+        await this.initializeEngine(id, session);
+        return;
+      } catch (error) {
+        this.logger.warn('Settle-timeout retry failed to initialize', { sessionId: id, error: String(error) });
+      }
+    }
+
+    this.settleRetries.delete(id);
+    this.logger.error(
+      `Session stuck initializing/authenticating for ${seconds}s after ${attempts} attempt(s) — marking failed`,
+      undefined,
+      { sessionId: id, action: 'settle_timeout' },
+    );
+    this.cancelReconnect(id);
     await this.updateStatus(id, SessionStatus.FAILED);
   }
 

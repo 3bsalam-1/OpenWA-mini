@@ -422,18 +422,56 @@ describe('SessionService', () => {
     beforeEach(() => jest.useFakeTimers());
     afterEach(() => jest.useRealTimers());
 
-    it('fails and destroys a session stuck in authenticating', async () => {
+    // A restore that stalls usually succeeds on a second attempt, so the
+    // watchdog retries once before writing the session off — otherwise a
+    // transient stall costs the operator a physical QR re-scan.
+    it('retries a stuck session once instead of failing it immediately', async () => {
       (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
       (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
 
       await service.start('sess-uuid-1');
       capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING); // arms the watchdog
       (repository.update as jest.Mock).mockClear();
+      mockEngine.initialize.mockClear();
 
       await jest.advanceTimersByTimeAsync(90_000);
 
       expect(mockEngine.destroy).toHaveBeenCalled();
+      expect(mockEngine.initialize).toHaveBeenCalled(); // re-initialised
+      expect(repository.update).not.toHaveBeenCalledWith('sess-uuid-1', { status: SessionStatus.FAILED });
+    });
+
+    it('fails the session when the retry also gets stuck', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING);
+
+      await jest.advanceTimersByTimeAsync(90_000); // first stall -> retry
+      capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING); // retry stalls too
+      await jest.advanceTimersByTimeAsync(90_000);
+
       expect(repository.update).toHaveBeenCalledWith('sess-uuid-1', { status: SessionStatus.FAILED });
+    });
+
+    it('resets the retry budget once a session settles', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING);
+      await jest.advanceTimersByTimeAsync(90_000); // consumes the one retry
+      capturedCallbacks.onStateChanged?.(EngineStatus.READY); // settled -> budget restored
+
+      (repository.update as jest.Mock).mockClear();
+      mockEngine.initialize.mockClear();
+      capturedCallbacks.onStateChanged?.(EngineStatus.AUTHENTICATING);
+      await jest.advanceTimersByTimeAsync(90_000);
+
+      // A fresh stall gets a fresh retry rather than an immediate failure.
+      expect(mockEngine.initialize).toHaveBeenCalled();
+      expect(repository.update).not.toHaveBeenCalledWith('sess-uuid-1', { status: SessionStatus.FAILED });
     });
 
     it('does not fail a session parked at qr_ready (waiting for scan)', async () => {

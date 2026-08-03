@@ -144,12 +144,21 @@ API_KEY=your-strong-secret-key
 | `DATABASE_LOGGING` | `false` | Log SQL queries |
 | `ENGINE_TYPE` | `whatsapp-web.js` | WhatsApp engine (only `whatsapp-web.js` is bundled) |
 | `SESSION_DATA_PATH` | `./data/sessions` | Directory for whatsapp-web.js LocalAuth/browser state |
-| `SESSION_SETTLE_TIMEOUT_MS` | `90000` | Fail a session if it hangs in `initializing`/`authenticating` past this (ms); frees a stuck Chromium and stops the auto-start loop |
+| `SESSION_SETTLE_TIMEOUT_MS` | `90000` | How long a session may hang in `initializing`/`authenticating` before the watchdog intervenes (ms). The stalled Chromium is destroyed and initialization **retried once**; a second stall marks the session `failed`. Effective budget is therefore ~2× this value |
 | `PUPPETEER_HEADLESS` | `true` | Run Chromium headless (`false` to show a window) |
 | `PUPPETEER_ARGS` | `--no-sandbox,--disable-setuid-sandbox` | Comma-separated Chromium launch flags |
 | `RATE_LIMIT_SHORT_TTL` / `RATE_LIMIT_SHORT_LIMIT` | `1000` / `10` | Per-second window (ms) and request cap — see [Rate Limiting](#rate-limiting) |
 | `RATE_LIMIT_MEDIUM_TTL` / `RATE_LIMIT_MEDIUM_LIMIT` | `60000` / `100` | Per-minute window and cap |
 | `RATE_LIMIT_LONG_TTL` / `RATE_LIMIT_LONG_LIMIT` | `3600000` / `1000` | Per-hour window and cap |
+| `TYPING_SIMULATION_ENABLED` | `false` | Master switch for human-like typing — see [Typing Simulation](#typing-simulation) |
+| `TYPING_WPM` | `45` | Typing speed in words per minute (10–200) |
+| `TYPING_MIN_MS` | `700` | Floor for one chunk's typing time (ms) |
+| `TYPING_MAX_MS` | `12000` | Ceiling for the **whole send**: pre-delay + every chunk (ms) |
+| `TYPING_PRE_DELAY_MS` | `800` | "Read and think" pause before the typing indicator turns on (ms) |
+| `TYPING_JITTER` | `0.15` | Randomness fraction; `0.15` scales each wait by a random 0.85–1.15 |
+| `TYPING_MARK_SEEN` | `false` | Mark the chat read before replying (emits blue ticks on your account) |
+| `TYPING_CHUNK_ENABLED` | `false` | Split long text into several bubbles |
+| `TYPING_CHUNK_MAX_CHARS` | `280` | Soft ceiling per bubble; an unbreakable token may exceed it |
 | `BASE_URL` | `http://localhost:{PORT}` | Base URL for generating QR scan URLs |
 
 Data is persisted in the `openwa-mini-data` Docker volume (or `./data/` locally).
@@ -353,8 +362,181 @@ curl -s $BASE/sessions/$SESSION_ID/messages/batch/batch_c1b723c0 \
 | `randomizeDelay` | bool | `true` | Add 0–2 s of random jitter on top of the base delay |
 | `stopOnError` | bool | `false` | Abort the entire batch on the first failure |
 | `batchId` | string | auto | Custom batch ID for idempotency checks |
+| `typing` | object | – | Typing-simulation overrides applied to every message ([see below](#typing-simulation)) |
 
 Maximum 100 recipients per batch. Use `{variable}` placeholders in `text` and pass matching `variables` per recipient.
+
+`delayBetweenMessages` remains the inter-recipient anti-ban pause. When typing simulation is on, typing time is
+**additional and per-message**; `estimatedCompletionTime` accounts for both.
+
+---
+
+## Typing Simulation
+
+By default this gateway sends messages instantly, which is indistinguishable from a paste. With typing simulation
+enabled, an outbound message instead emits WhatsApp's `composing` ("typing…") presence, waits a duration derived
+from the message content, and only then delivers — optionally as several shorter bubbles rather than one wall of
+text.
+
+**It is off by default.** Enabling it adds latency to every send.
+
+### How the duration is computed
+
+`charsPerSecond = wpm × 5 ÷ 60` (45 wpm ≈ 3.75 chars/sec). On top of the raw character count:
+
+- URLs are charged a flat cost instead of their length — nobody types an 80-character link character by character.
+- Emoji are charged less than their code-unit length (one picker tap).
+- A short pause is added at each sentence boundary (`.`, `?`, `!`, newline).
+- Every wait is multiplied by a random jitter factor in `[1 − TYPING_JITTER, 1 + TYPING_JITTER]`.
+
+### Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `TYPING_SIMULATION_ENABLED` | `false` | Master switch |
+| `TYPING_WPM` | `45` | Typing speed in words per minute (10–200) |
+| `TYPING_MIN_MS` | `700` | Floor for one chunk's typing time |
+| `TYPING_MAX_MS` | `12000` | Ceiling for the **whole send**: pre-delay + every chunk |
+| `TYPING_PRE_DELAY_MS` | `800` | "Read and think" pause before the indicator turns on |
+| `TYPING_JITTER` | `0.15` | Randomness fraction applied to every wait |
+| `TYPING_MARK_SEEN` | `false` | Mark the chat read before replying |
+| `TYPING_CHUNK_ENABLED` | `false` | Split long text into several bubbles |
+| `TYPING_CHUNK_MAX_CHARS` | `280` | Soft ceiling per bubble |
+
+`TYPING_MAX_MS` is a **total budget, not a per-chunk clamp**. If the computed plan exceeds it, every wait is scaled
+down proportionally, so one message's *simulation* never exceeds this no matter how many chunks the text splits
+into. The total ceiling outranks the `TYPING_MIN_MS` per-chunk floor.
+
+Note this bounds the simulation, not necessarily the HTTP request. Concurrent sends **to the same chat** are
+serialized so their typing indicators cannot interleave, so a request may additionally wait for those queued ahead
+of it. That queue is capped: past 8 waiting sends for one chat, further sends skip serialization rather than
+queue indefinitely — a briefly flickering indicator is preferable to a hung request. Sends to *different* chats
+never wait on each other.
+
+All values are clamped on the way in — `maxMs` to 30 s, `preDelayMs` to 10 s, `wpm` to 10–200 — no matter whether
+they arrive from a request, a session's `config`, or an environment variable.
+
+`TYPING_MARK_SEEN` defaults to **off** because it is an observable side effect on the operator's real account —
+it clears unread state and emits blue ticks. For unprompted OTP pushes there is usually no unread message to mark
+seen anyway, so it earns its keep only in reply-to-inbound flows.
+
+Typing simulation applies to group chats (`@g.us`) exactly as it does to direct chats.
+
+### Per-request overrides
+
+Precedence is **request > session > env**. A session can carry a `typing` block in its `config` column; a single
+request can override both via the optional `typing` object on `POST /send-text` (and on `options` for `/send-bulk`):
+
+| Field | Type | Bounds |
+|---|---|---|
+| `typing.enabled` | bool | – |
+| `typing.wpm` | int | 10–200 |
+| `typing.minMs` | int | 0–30000 |
+| `typing.maxMs` | int | 0–30000 |
+| `typing.chunk` | bool | – |
+
+Out-of-bounds values are rejected with `400`; an unbounded `maxMs` from a caller would be a self-inflicted DoS.
+
+### Response shape
+
+`messageId` is always a **real WhatsApp message ID** (`true_<chat>_<hex>`) — the send is confirmed against
+WhatsApp's own message store before the API responds. If it cannot be confirmed after several lookups the
+request fails with `400` rather than returning a placeholder, so any ID you receive is safe to store and to
+correlate with delivery receipts.
+
+`messageId` and `timestamp` are unchanged and always present — `messageId` is the first (or only) chunk's ID.
+Three optional fields appear **only when simulation ran**: `messageIds` (one per chunk), `typingMs`, and `chunks`.
+Existing consumers are unaffected.
+
+Two caveats when chunking is on. Bulk batch results record only the **first** bubble's ID per recipient. And if a
+send fails partway through a chunked message, the earlier bubbles have already been delivered — the stored message
+is marked `failed` with `metadata.partialDelivery = true` and `metadata.messageIds` listing what did land, so a
+retry can be recognised as a partial re-send rather than a fresh one.
+
+### Worked example
+
+```bash
+curl -X POST http://localhost:2785/api/sessions/$SESSION_ID/messages/send-text \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "chatId": "966512345678@c.us",
+    "text": "Hi! Thanks for reaching out. I will check on that and get back to you shortly.",
+    "typing": { "enabled": true, "wpm": 50 }
+  }'
+```
+
+At 50 wpm the 78-character body works out to roughly 18.7 s of raw typing, which the 12 s total budget scales
+down; including the ~0.8 s pre-delay, the recipient sees "typing…" for about 12 s before the message lands:
+
+```json
+{
+  "messageId": "true_966512345678@c.us_3EB0123456789",
+  "timestamp": 1706868000,
+  "messageIds": ["true_966512345678@c.us_3EB0123456789"],
+  "typingMs": 12000,
+  "chunks": 1
+}
+```
+
+### Checking whether a message was actually delivered
+
+`GET /api/sessions/{id}/messages` refreshes delivery status from WhatsApp's own acks on every read, so the
+`status` field is a real answer rather than an optimistic guess:
+
+| status | Meaning |
+|---|---|
+| `pending` | Stored, not yet dispatched |
+| `sent` | Dispatched to WhatsApp (✓) |
+| `delivered` | Reached the recipient's device (✓✓) |
+| `read` | Opened by the recipient (blue ticks) |
+| `failed` | Send threw |
+
+```bash
+curl -s "http://localhost:2785/api/sessions/$SESSION_ID/messages?chatId=966512345678@c.us&limit=5" \
+  -H "X-API-Key: $API_KEY"
+```
+
+Status only ever moves forward — a stale ack can never demote a message already reported as `read`.
+
+Acks are **polled from WhatsApp's message store on read**, not driven by the `message_ack` event, because that
+event does not fire on current WhatsApp Web builds. The refresh is best-effort: if it fails, you still get the
+history, just with the previously known status.
+
+Messages sent before this behaviour existed may carry a legacy `unconfirmed:` ID; those can never progress past
+`sent`, because there is no real ID to match an ack against.
+
+### Recommended settings for OTP
+
+Typing simulation is worth enabling for OTP only as an anti-ban signal; it always costs latency. A short code
+at the default 45 wpm takes ~6.5 s. Tuning brings that down:
+
+```json
+{ "typing": { "enabled": true, "wpm": 90, "maxMs": 3000 } }
+```
+
+| Setting | Typing time for a ~19-char OTP |
+|---|---|
+| `enabled: false` (default) | 0 s — instant, no indicator |
+| default 45 wpm | ~6.5 s |
+| `wpm: 90, maxMs: 3000` | ~3 s |
+
+Set them per request, or globally via `TYPING_WPM` / `TYPING_MAX_MS`.
+
+### ⚠️ Latency and OTP delivery
+
+`POST /send-text` is **synchronous** — it blocks for the full simulation before responding. `TYPING_MAX_MS` exists
+precisely because this gateway's primary use case is OTP delivery, and an OTP that takes 20 s to arrive is a broken
+product. Keep the budget tight for OTP traffic, or leave simulation off for it entirely.
+
+If you need a non-blocking send, use `POST /send-bulk` with a single recipient: it returns `202 Accepted` with a
+`statusUrl` you can poll.
+
+### Plugin hooks
+
+Two hook events fire around the simulation, between `message:sending` and `message:sent`:
+`message:typing:start` and `message:typing:stop`. Both receive `{ sessionId, chatId, plan }`, where `plan`
+contains `chunks`, `preDelayMs`, `chunkMs`, and `totalMs`.
 
 ---
 

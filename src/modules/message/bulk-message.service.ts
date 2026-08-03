@@ -11,6 +11,10 @@ import {
 } from './entities/message-batch.entity';
 import { SendBulkMessageDto } from './dto/bulk-message.dto';
 import { SessionService } from '../session/session.service';
+import { ConfigService } from '@nestjs/config';
+import { TypingSimulatorService } from './typing-simulator.service';
+import { TypingOptions, TypingOverrides, resolveTypingOptions } from './typing-options';
+import { MessageResult } from '../../engine/interfaces/whatsapp-engine.interface';
 
 @Injectable()
 export class BulkMessageService implements OnModuleInit {
@@ -21,6 +25,8 @@ export class BulkMessageService implements OnModuleInit {
     @InjectRepository(MessageBatch, 'data')
     private readonly batchRepository: Repository<MessageBatch>,
     private readonly sessionService: SessionService,
+    private readonly configService: ConfigService,
+    private readonly typingSimulator: TypingSimulatorService,
   ) {}
 
   // In-progress batches are tracked only in memory, so a restart leaves any
@@ -60,6 +66,7 @@ export class BulkMessageService implements OnModuleInit {
       delayBetweenMessages: dto.options?.delayBetweenMessages ?? 3000,
       randomizeDelay: dto.options?.randomizeDelay ?? true,
       stopOnError: dto.options?.stopOnError ?? false,
+      typing: dto.options?.typing,
     };
 
     const progress: BatchProgress = {
@@ -141,6 +148,14 @@ export class BulkMessageService implements OnModuleInit {
       return;
     }
 
+    // Resolve typing options once for the batch: env < session < batch options.
+    const session = await this.sessionService.findOne(batch.sessionId);
+    const typingOptions = resolveTypingOptions(
+      this.configService.get<TypingOverrides>('typing'),
+      (session?.config as { typing?: TypingOverrides } | undefined)?.typing,
+      (batch.options as { typing?: TypingOverrides }).typing,
+    );
+
     const results: BatchMessageResult[] = batch.results || [];
 
     for (let i = batch.currentIndex; i < batch.messages.length; i++) {
@@ -151,7 +166,17 @@ export class BulkMessageService implements OnModuleInit {
 
       try {
         const text = this.applyVariables((msg.content as { text?: string }).text || '', msg.variables);
-        const messageResult = await engine.sendTextMessage(msg.chatId, text);
+        // Typing time is per-message and additional to delayBetweenMessages,
+        // whose anti-ban pacing role is unchanged.
+        const { results: sendResults } = await this.typingSimulator.run<MessageResult>({
+          sessionId: batch.sessionId,
+          chatId: msg.chatId,
+          text,
+          options: typingOptions,
+          engine,
+          send: chunk => engine.sendTextMessage(msg.chatId, chunk),
+        });
+        const messageResult = sendResults[0];
 
         result.status = BatchMessageStatus.SENT;
         result.messageId = messageResult.id;
@@ -198,6 +223,31 @@ export class BulkMessageService implements OnModuleInit {
 
     this.processingBatches.delete(batch.id);
     this.logger.log(`Batch ${batch.batchId} done: ${batch.progress.sent} sent, ${batch.progress.failed} failed`);
+  }
+
+  /**
+   * Upper-bound typing time added per message, for the ETA the API returns.
+   * Uses the total budget rather than a per-text estimate: the controller does
+   * not have the message bodies at hand, and over-estimating an ETA is the
+   * safer direction to be wrong in.
+   */
+  estimateTypingMsPerMessage(options: TypingOptions): number {
+    if (!options?.enabled) return 0;
+    return Math.max(0, options.maxMs ?? 0);
+  }
+
+  /**
+   * Resolve typing options through all three layers for a session. Exposed so
+   * the controller's ETA uses the same session config that processBatch will,
+   * rather than an env-only view that ignores a session-level enable.
+   */
+  async resolveTypingForSession(sessionId: string, request?: TypingOverrides): Promise<TypingOptions> {
+    const session = await this.sessionService.findOne(sessionId);
+    return resolveTypingOptions(
+      this.configService.get<TypingOverrides>('typing'),
+      (session?.config as { typing?: TypingOverrides } | undefined)?.typing,
+      request,
+    );
   }
 
   private applyVariables(text: string, variables?: Record<string, string>): string {

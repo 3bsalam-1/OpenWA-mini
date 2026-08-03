@@ -54,7 +54,15 @@ export class MessageController {
     @Body() dto: SendBulkMessageDto,
   ): Promise<BulkMessageResponseDto> {
     const batch = await this.bulkMessageService.createBatch(sessionId, dto);
-    const estimatedTime = new Date(Date.now() + batch.messages.length * (batch.options?.delayBetweenMessages || 3000));
+
+    // Typing time is per-message and additional to the inter-recipient delay;
+    // omitting it would make this ETA a lie the moment simulation is enabled.
+    // Resolved through the same three layers processBatch uses, so a
+    // session-level enable is reflected here too.
+    const typingOptions = await this.bulkMessageService.resolveTypingForSession(sessionId, dto.options?.typing);
+    const perMessageMs =
+      (batch.options?.delayBetweenMessages || 3000) + this.bulkMessageService.estimateTypingMsPerMessage(typingOptions);
+    const estimatedTime = new Date(Date.now() + batch.messages.length * perMessageMs);
     return {
       batchId: batch.batchId,
       status: batch.status,

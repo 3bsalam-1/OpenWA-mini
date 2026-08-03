@@ -12,6 +12,7 @@ import {
   IsNotEmpty,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { TypingOverridesDto } from './send-message.dto';
 
 class BulkMessageItemDto {
   @ApiProperty({ description: 'Recipient chat ID', example: '966512345678@c.us' })
@@ -46,6 +47,15 @@ class BulkMessageOptionsDto {
   @IsOptional()
   @IsBoolean()
   stopOnError?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Typing-simulation overrides applied to every message in the batch',
+    type: TypingOverridesDto,
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TypingOverridesDto)
+  typing?: TypingOverridesDto;
 }
 
 export class SendBulkMessageDto {

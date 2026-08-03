@@ -53,4 +53,22 @@ export interface IWhatsAppEngine {
 
   // Messaging
   sendTextMessage(chatId: string, text: string): Promise<MessageResult>;
+
+  // Presence (optional — an adapter that cannot signal presence simply omits
+  // these, and callers degrade to sending without a typing indicator)
+  supportsPresence?(): boolean;
+  startTyping?(chatId: string): Promise<void>;
+  stopTyping?(chatId: string): Promise<void>;
+  markSeen?(chatId: string): Promise<void>;
+
+  /**
+   * Current delivery acks for outgoing messages in a chat, keyed by message ID.
+   *
+   * Polled rather than event-driven: the `message_ack` event does not fire on
+   * current WhatsApp Web builds, so reading the store is the only reliable way
+   * to learn whether a message was actually delivered.
+   *
+   * ack values: 0 pending, 1 sent (✓), 2 delivered (✓✓), 3 read, 4 played.
+   */
+  getMessageAcks?(chatId: string): Promise<Record<string, number>>;
 }

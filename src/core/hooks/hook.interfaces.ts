@@ -14,6 +14,8 @@ export type HookEvent =
   // Message lifecycle
   | 'message:received'
   | 'message:sending'
+  | 'message:typing:start'
+  | 'message:typing:stop'
   | 'message:sent'
   | 'message:failed'
   | 'message:ack';
