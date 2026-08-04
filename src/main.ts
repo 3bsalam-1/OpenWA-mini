@@ -4,6 +4,8 @@ import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { ShutdownService } from './common/services/shutdown.service';
+import { registerProcessSafetyHandlers } from './common/process-safety';
+import { createLogger } from './common/services/logger.service';
 import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -53,6 +55,11 @@ SESSION_DATA_PATH=./data/sessions
 }
 
 async function bootstrap() {
+  // Register before anything else can throw: whatsapp-web.js attaches async
+  // handlers to Puppeteer events that nothing awaits, so a browser torn down
+  // mid-flight rejects outside every try/catch and would kill the whole API.
+  registerProcessSafetyHandlers(createLogger('Process'));
+
   const app = await NestFactory.create(AppModule);
 
   // Enable shutdown hooks for graceful shutdown

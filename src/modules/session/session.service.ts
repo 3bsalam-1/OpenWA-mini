@@ -261,6 +261,22 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
         this.logger.warn(`Session disconnected: ${reason}`, { sessionId: id, reason, action: 'disconnected' });
         void this.hookManager.execute('session:disconnected', { reason }, { sessionId: id, source: 'Engine' });
         void this.updateStatus(id, SessionStatus.DISCONNECTED);
+
+        if (SessionService.isUnrecoverableDisconnect(reason)) {
+          // The device was unlinked (or auth was rejected): no amount of
+          // reconnecting can restore this session — it needs a fresh QR scan.
+          // Retrying is not merely futile, it re-enters the whatsapp-web.js
+          // teardown path whose detached 'framenavigated' handler rejects with
+          // "Execution context was destroyed" once the browser is gone.
+          this.logger.warn(`Session requires re-authentication after '${reason}' — not reconnecting`, {
+            sessionId: id,
+            reason,
+            action: 'reauth_required',
+          });
+          void this.teardownEngine(id);
+          return;
+        }
+
         this.scheduleReconnect(id, session);
       },
       onStateChanged: (engineState: EngineStatus): void => {
@@ -355,6 +371,31 @@ export class SessionService implements OnModuleDestroy, OnModuleInit {
     );
     this.cancelReconnect(id);
     await this.updateStatus(id, SessionStatus.FAILED);
+  }
+
+  /**
+   * Disconnect reasons that reconnecting can never fix — the link is gone at
+   * WhatsApp's end, so only a new QR scan restores the session.
+   */
+  private static isUnrecoverableDisconnect(reason: string): boolean {
+    const normalised = (reason || '').toUpperCase();
+    return normalised.includes('LOGOUT') || normalised.includes('AUTHENTICATION FAILED');
+  }
+
+  /** Drop the engine and its browser, cancelling any pending reconnect. */
+  private async teardownEngine(id: string): Promise<void> {
+    this.cancelReconnect(id);
+    this.clearSettleTimer(id);
+    this.settleRetries.delete(id);
+
+    const engine = this.engines.get(id);
+    if (!engine) return;
+    this.engines.delete(id);
+    try {
+      await engine.destroy();
+    } catch (error) {
+      this.logger.warn('Engine destroy failed during teardown', { sessionId: id, error: String(error) });
+    }
   }
 
   private scheduleReconnect(id: string, session: Session): void {

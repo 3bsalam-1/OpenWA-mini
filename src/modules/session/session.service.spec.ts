@@ -488,4 +488,64 @@ describe('SessionService', () => {
       expect(mockEngine.destroy).not.toHaveBeenCalled();
     });
   });
+
+  // A LOGOUT means the device was unlinked on the phone. Reconnecting can never
+  // succeed without a fresh QR scan, and each attempt re-enters the
+  // whatsapp-web.js teardown path that produced "Execution context was
+  // destroyed" and killed the process in production.
+  describe('disconnect handling', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('does not schedule a reconnect after a LOGOUT', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      mockEngine.initialize.mockClear();
+
+      capturedCallbacks.onDisconnected?.('LOGOUT');
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(mockEngine.initialize).not.toHaveBeenCalled();
+    });
+
+    it('tears the engine down after a LOGOUT so no dead browser lingers', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      capturedCallbacks.onDisconnected?.('LOGOUT');
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(mockEngine.destroy).toHaveBeenCalled();
+      expect(service.isActive('sess-uuid-1')).toBe(false);
+    });
+
+    it('still reconnects on a transient drop', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      mockEngine.initialize.mockClear();
+
+      capturedCallbacks.onDisconnected?.('NAVIGATION');
+      await jest.advanceTimersByTimeAsync(30_000);
+
+      expect(mockEngine.initialize).toHaveBeenCalled();
+    });
+
+    it('does not reconnect after an authentication failure', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+
+      await service.start('sess-uuid-1');
+      mockEngine.initialize.mockClear();
+
+      capturedCallbacks.onDisconnected?.('Authentication failed');
+      await jest.advanceTimersByTimeAsync(120_000);
+
+      expect(mockEngine.initialize).not.toHaveBeenCalled();
+    });
+  });
 });
