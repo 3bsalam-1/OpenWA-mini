@@ -102,5 +102,12 @@
       }
     },
     "testEnvironment": "node"
+  },
+  "overrides": {
+    "tar": "^7.5.22",
+    "@nestjs/swagger": {
+      "js-yaml": "^5.2.3"
+    },
+    "@tootallnate/once": "^2.0.1"
   }
 }

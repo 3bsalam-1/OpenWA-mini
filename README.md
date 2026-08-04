@@ -14,6 +14,8 @@ A self-hosted, single-container REST API for sending WhatsApp OTPs (and bulk tex
 | **QR authentication** | Scan from a browser — `/qr/scan` auto-refreshes every 15 s |
 | **Text send** | Single message to one recipient |
 | **Bulk send** | Up to 100 recipients per batch, variable substitution, configurable delay |
+| **Typing simulation** | Optional "typing…" presence for a content-proportional duration before delivery — off by default ([details](#typing-simulation)) |
+| **Delivery tracking** | Message status reflects WhatsApp's own acks: `sent` → `delivered` → `read` |
 | **Message history** | Queryable log of sent/received messages (SQLite) |
 | **API key auth** | OPERATOR / ADMIN roles — set your key in `.env` or let it auto-generate |
 | **Rate limiting** | Three-tier (per-second, per-minute, per-hour) |
@@ -226,9 +228,9 @@ Validation failures return `400` with `message` as an array of per-field errors 
 
 | Method | Route | Role | Description |
 |---|---|---|---|
-| `POST` | `/api/sessions/:sessionId/messages/send-text` | operator | Send one text message |
+| `POST` | `/api/sessions/:sessionId/messages/send-text` | operator | Send one text message. Accepts an optional `typing` block ([details](#typing-simulation)) |
 | `POST` | `/api/sessions/:sessionId/messages/send-bulk` | operator | Send to multiple recipients (async) |
-| `GET` | `/api/sessions/:sessionId/messages` | any | Message history |
+| `GET` | `/api/sessions/:sessionId/messages` | any | Message history — refreshes delivery status from WhatsApp on each read ([details](#checking-whether-a-message-was-actually-delivered)) |
 | `GET` | `/api/sessions/:sessionId/messages/batch/:batchId` | any | Bulk send status |
 | `POST` | `/api/sessions/:sessionId/messages/batch/:batchId/cancel` | operator | Cancel running batch |
 
@@ -558,7 +560,9 @@ POST /sessions   →  CREATED
 
 The `status` field on a session reports one of: `created`, `initializing`, `qr_ready`, `authenticating`, `ready`, `disconnected`, or `failed` (set when startup or authentication errors out).
 
-**Auto-start on boot:** sessions that were active when the server stopped are automatically re-started on the next boot (restored from LocalAuth — no re-scan if the session is still valid). If a restored session hangs in `initializing`/`authenticating`, the settle-timeout (`SESSION_SETTLE_TIMEOUT_MS`) marks it `failed` so it doesn't pin a browser or re-hang on every restart.
+**Auto-start on boot:** sessions that were active when the server stopped are automatically re-started on the next boot (restored from LocalAuth — no re-scan if the session is still valid).
+
+If a restored session hangs in `initializing`/`authenticating`, the settle watchdog (`SESSION_SETTLE_TIMEOUT_MS`, default 90 s) destroys the stalled Chromium and **retries initialization once**. A stalled restore commonly succeeds on the second attempt, and failing outright would cost a physical QR re-scan. Only if the retry also stalls is the session marked `failed` — which then frees the browser and stops the auto-start loop, since `failed` sessions are not auto-started.
 
 On unexpected disconnect the service retries with exponential back-off (5 attempts, base 5 s by default). Override per session via `config`:
 
@@ -604,7 +608,7 @@ openwa-mini/
 │   ├── main.ts                        # Bootstrap, Swagger, CORS, validation
 │   ├── app.module.ts                  # Root module (TypeORM ×2, throttler)
 │   ├── config/configuration.ts        # Typed config from environment variables
-│   ├── common/                        # Filters, interceptors, logger, security
+│   ├── common/                        # Logger, security, transformers, utils
 │   ├── core/
 │   │   ├── hooks/                     # HookManager — event lifecycle hooks
 │   │   └── plugins/                   # Plugin loader & storage service
@@ -620,6 +624,9 @@ openwa-mini/
 │       ├── auth/                      # API key management (ADMIN / OPERATOR / VIEWER)
 │       ├── session/                   # Session CRUD, QR flow, auto-reconnect
 │       ├── message/                   # send-text, send-bulk, batch tracking
+│       │   ├── typing-simulator.service.ts   # Timing model, serialization, abort
+│       │   ├── typing-options.ts             # 3-layer config resolution + clamping
+│       │   └── typing-chunker.ts             # Sentence/word splitter (URL-safe)
 │       └── health/                    # /health, /health/live, /health/ready
 ├── data/                              # Runtime data — gitignored
 │   ├── main.sqlite                    # Auth database (API keys)
@@ -632,6 +639,57 @@ openwa-mini/
 
 ---
 
+## Dependency overrides
+
+`npm audit` reports **zero vulnerabilities at every severity**. Three `overrides` entries in `package.json` keep it
+there — each targets a transitive dependency whose parent has not yet released a fix:
+
+```json
+"overrides": {
+  "tar": "^7.5.22",
+  "@tootallnate/once": "^2.0.1",
+  "@nestjs/swagger": { "js-yaml": "^5.2.3" }
+}
+```
+
+| Override | Chain | Why an override rather than an upgrade |
+|---|---|---|
+| `tar` | `sqlite3 → node-gyp → cacache → tar` | `<=7.5.20` is a **critical** advisory (hardlink path traversal). `npm audit fix --force` upgrades **sqlite3 to 6.x**, but TypeORM 0.3.x declares `sqlite3: ^5.0.3` as its optional peer — that would leave TypeORM's supported range to patch a build-time dependency |
+| `@tootallnate/once` | `sqlite3 → node-gyp → make-fetch-happen → http-proxy-agent → @tootallnate/once` | `http-proxy-agent@4` pins `"1"`, and `<2.0.1` is vulnerable. Same sqlite3-major problem as above; the v2 API is unchanged |
+| `js-yaml` (scoped) | `@nestjs/swagger → js-yaml` | `@nestjs/swagger@11.4.6` is already the latest and ships `js-yaml@5.2.1`, which carries a **high** DoS advisory (`>=5.0.0 <=5.2.1`). Deliberately **scoped to the swagger subtree** — ESLint's config loader uses `js-yaml@4.x`, and a blanket override would force a major bump on an unrelated subtree |
+
+Everything here is a *transitive* pin; no direct dependency was upgraded to satisfy the audit.
+
+Verified after the overrides: a clean `npm ci` builds `sqlite3` from source, both SQLite databases open, Swagger
+renders at `/api/docs`, the full test suite passes, and a live WhatsApp send still succeeds. Revisit each entry
+when its parent publishes a fix — particularly `tar`/`@tootallnate/once` once TypeORM widens its `sqlite3` peer
+range, which would let the whole `node-gyp` chain move forward on its own.
+
+---
+
+## WhatsApp Web compatibility
+
+`whatsapp-web.js` is **pinned to an exact version (`1.34.7`)** in `package.json` — deliberately, not by oversight.
+It drives WhatsApp Web by injecting code into a real page, so a WhatsApp-side change can break it without any
+release on either side. Several of its APIs already fail on current builds, and this project routes around them:
+
+| Library API | Behaviour on current builds | What this project does instead |
+|---|---|---|
+| `Client.getChatById()` | Throws `DataError: IDBObjectStore` (resolves the chat *as a model*) | Never resolves chat models; passes the raw `…@c.us` id |
+| `Chat.sendStateTyping()` | Returns `true` unconditionally — its page callback never awaits the async helper, so failures vanish | Calls `WWebJS.sendChatstate` via `pupPage.evaluate` **with** `await`, and surfaces the error |
+| `Client.sendMessage()` | Delivers, but resolves `undefined` on LID-addressed chats (`…@lid`) | Recovers the real ID from WhatsApp's message store via `String(msg.id)` |
+| `message_ack` / `message_create` events | Never fire | Delivery status is polled from the message store instead |
+| `LocalWebCache.persist()` | Throws on `null` — its `manifest-<version>.json` regex no longer matches, killing the process at session start | `webVersionCache: { type: 'none' }` |
+
+Because the workarounds are calibrated to this exact release, **widening the version range can silently
+reintroduce every one of these failures** — mostly as silent no-ops rather than errors. Upgrade deliberately, and
+re-verify presence and send confirmation against a live session afterwards.
+
+> Tested on `2.0.0-alpha.0`: it links the device on the phone but never fires `authenticated`, so sessions hang at
+> `qr_ready` while consuming WhatsApp's 4-linked-device limit. Not usable at time of writing.
+
+---
+
 ## Tech Stack
 
 | Layer | Technology |
@@ -639,7 +697,7 @@ openwa-mini/
 | Runtime | Node.js 22 LTS |
 | Framework | NestJS 11.x |
 | Language | TypeScript 5.x |
-| WhatsApp engine | whatsapp-web.js (Puppeteer / LocalAuth) |
+| WhatsApp engine | whatsapp-web.js **1.34.7, pinned exactly** (Puppeteer / LocalAuth) |
 | Database | SQLite via TypeORM (Postgres also supported for the data DB) |
 | Container | Docker — single image, no sidecars |
 
