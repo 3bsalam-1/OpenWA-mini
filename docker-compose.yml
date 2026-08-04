@@ -20,6 +20,31 @@ services:
       - PLUGINS_ENABLED=${PLUGINS_ENABLED:-true}
       - PLUGINS_DIR=/app/data/plugins
       - API_KEY=${API_KEY:-}
+      # Session lifecycle
+      - SESSION_SETTLE_TIMEOUT_MS=${SESSION_SETTLE_TIMEOUT_MS:-90000}
+      # QR scan links — BASE_URL must be reachable from the browser that scans,
+      # so it is the host's URL, not the container's.
+      - BASE_URL=${BASE_URL:-}
+      - QR_TOKEN_SECRET=${QR_TOKEN_SECRET:-}
+      - QR_TOKEN_TTL_MS=${QR_TOKEN_TTL_MS:-600000}
+      - CORS_ORIGINS=${CORS_ORIGINS:-*}
+      # Rate limiting
+      - RATE_LIMIT_SHORT_TTL=${RATE_LIMIT_SHORT_TTL:-1000}
+      - RATE_LIMIT_SHORT_LIMIT=${RATE_LIMIT_SHORT_LIMIT:-10}
+      - RATE_LIMIT_MEDIUM_TTL=${RATE_LIMIT_MEDIUM_TTL:-60000}
+      - RATE_LIMIT_MEDIUM_LIMIT=${RATE_LIMIT_MEDIUM_LIMIT:-100}
+      - RATE_LIMIT_LONG_TTL=${RATE_LIMIT_LONG_TTL:-3600000}
+      - RATE_LIMIT_LONG_LIMIT=${RATE_LIMIT_LONG_LIMIT:-1000}
+      # Typing simulation (off by default — see README "Typing Simulation")
+      - TYPING_SIMULATION_ENABLED=${TYPING_SIMULATION_ENABLED:-false}
+      - TYPING_WPM=${TYPING_WPM:-45}
+      - TYPING_MIN_MS=${TYPING_MIN_MS:-700}
+      - TYPING_MAX_MS=${TYPING_MAX_MS:-12000}
+      - TYPING_PRE_DELAY_MS=${TYPING_PRE_DELAY_MS:-800}
+      - TYPING_JITTER=${TYPING_JITTER:-0.15}
+      - TYPING_MARK_SEEN=${TYPING_MARK_SEEN:-false}
+      - TYPING_CHUNK_ENABLED=${TYPING_CHUNK_ENABLED:-false}
+      - TYPING_CHUNK_MAX_CHARS=${TYPING_CHUNK_MAX_CHARS:-280}
     volumes:
       - openwa-mini-data:/app/data
     healthcheck:
