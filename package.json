@@ -1,10 +1,35 @@
 {
   "name": "openwa-mini",
-  "version": "1.0.0",
-  "description": "Open Source WhatsApp API Gateway - Free, Self-Hosted HTTP API for WhatsApp",
-  "author": "Yudhi Armyndharis & OpenWA Mini Contributors",
-  "private": true,
+  "version": "1.1.0",
+  "description": "Self-hosted WhatsApp OTP gateway \u2014 REST API for sending OTPs and bulk text messages, with optional human-like typing simulation and real delivery tracking.",
+  "author": "Ahmed Mohamed <3bsalam0@gmail.com>",
+  "contributors": [
+    "Yudhi Armyndharis <yudhi@rmyndharis.com> (original author of OpenWA)",
+    "Yosef Chai <amstrong.bil@gmail.com>"
+  ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/3bsalam-1/OpenWA-mini.git"
+  },
+  "bugs": {
+    "url": "https://github.com/3bsalam-1/OpenWA-mini/issues"
+  },
+  "homepage": "https://github.com/3bsalam-1/OpenWA-mini#readme",
+  "keywords": [
+    "whatsapp",
+    "whatsapp-api",
+    "otp",
+    "otp-gateway",
+    "whatsapp-web",
+    "nestjs",
+    "self-hosted",
+    "rest-api",
+    "typing-indicator",
+    "bulk-messaging",
+    "docker"
+  ],
+  "private": true,
   "engines": {
     "node": ">=20"
   },

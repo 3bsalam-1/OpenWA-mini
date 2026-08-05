@@ -1,8 +1,17 @@
-# OpenWA Mini v1.0.0 — Minimal WhatsApp OTP Gateway
+# OpenWA Mini — Minimal WhatsApp OTP Gateway
+
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen.svg)](https://nodejs.org)
+[![NestJS](https://img.shields.io/badge/NestJS-11-ea2845.svg)](https://nestjs.com)
+[![Tests](https://img.shields.io/badge/tests-222%20passing-success.svg)](#testing)
+[![npm audit](https://img.shields.io/badge/vulnerabilities-0-success.svg)](#dependency-overrides)
 
 A self-hosted, single-container REST API for sending WhatsApp OTPs (and bulk text messages) to multiple phone numbers. Built on [whatsapp-web.js](https://github.com/pedroslopez/whatsapp-web.js) and NestJS.
 
 > **Scope** — This is a stripped-down build focused on OTP delivery. It keeps only what you need: multi-session management, QR-code authentication, single-text send, and bulk-text send. No Redis, no S3, no dashboard, no sidecar services — just SQLite and a single Docker container.
+>
+> **Not an official WhatsApp product.** It drives WhatsApp Web through a headless browser, which is not a supported integration path. Automated sending can get a number rate-limited or banned — see [Typing Simulation](#typing-simulation) for the anti-ban signals this project implements, and use a number you can afford to lose while testing.
 
 ---
 
@@ -598,6 +607,46 @@ docker compose down
 
 The container runs as a non-root `openwa-mini` user. All persistent state (SQLite files, session browser profiles) lives in the `openwa-mini-data` volume mounted at `/app/data`.
 
+### Environment variables under Docker — read this first
+
+`docker-compose.yml` enumerates environment variables **explicitly**. A variable in `.env`
+only reaches the container if compose references it, which produces three different
+behaviours that are easy to mistake for bugs:
+
+| Behaviour | Variables | What happens |
+|---|---|---|
+| **Passed through** | `API_KEY`, `BASE_URL`, `TYPING_*`, `SESSION_SETTLE_TIMEOUT_MS`, `QR_TOKEN_*`, `CORS_ORIGINS`, `RATE_LIMIT_*`, `PUPPETEER_HEADLESS`, `PUPPETEER_ARGS`, `NODE_ENV`, `LOG_LEVEL`, `ENGINE_TYPE`, `PLUGINS_ENABLED` | Your `.env` value wins |
+| **Hardcoded** | `PORT`, `DATABASE_TYPE`, `DATABASE_NAME`, `SESSION_DATA_PATH`, `PLUGINS_DIR` | Your `.env` value is **ignored** — these are pinned to `/app/data` paths so state lands in the volume |
+| **Never referenced** | `PUPPETEER_EXECUTABLE_PATH` | Never reaches the container. The image sets its own (`/usr/bin/chromium`) |
+
+Three consequences worth internalising:
+
+- **`PORT` does nothing under Docker.** The container always listens on 2785 internally;
+  the *host* port is `API_PORT`. Set `API_PORT=3000`, not `PORT=3000`.
+- **Don't set `PUPPETEER_ARGS` for Docker** unless you mean to. It overrides
+  compose's container-tuned defaults, dropping `--disable-crashpad`, `--no-zygote`,
+  `--disable-gpu` and `--disable-software-rasterizer`. The image ships a crashpad
+  workaround that depends on those.
+- **`BASE_URL` must be reachable by whatever scans the QR** — it builds the scan URL.
+  `http://localhost:2785` is fine locally, but on a server it needs the external URL.
+
+A minimal `.env` for a server deployment:
+
+```env
+API_PORT=2785                        # host port (NOT "PORT")
+API_KEY=your-strong-secret-key
+NODE_ENV=production
+BASE_URL=https://wa.example.com      # must be reachable by the scanning browser
+QR_TOKEN_SECRET=some-fixed-secret    # pin it, or scan links break across restarts
+
+# optional — typing simulation
+TYPING_SIMULATION_ENABLED=true
+TYPING_WPM=90
+TYPING_MAX_MS=3000
+```
+
+No `PUPPETEER_*` lines: Docker supplies Chromium and the correct flags.
+
 ---
 
 ## Project Structure
@@ -703,6 +752,61 @@ re-verify presence and send confirmation against a live session afterwards.
 
 ---
 
+## Testing
+
+```bash
+npm test              # unit tests
+npm run test:cov      # with coverage (thresholds enforced in package.json)
+npm run lint          # eslint --fix
+npm run build         # tsc via nest build
+```
+
+222 tests across 13 suites. Two conventions worth knowing before adding more:
+
+- **Tests never sleep in real time.** `TypingSimulatorService` takes its clock and RNG
+  by injection, so timing behaviour is asserted against a fake clock. The whole suite
+  runs in ~2 s. A test that actually waits will be rejected in review.
+- **`npm run lint` mutates source** (`eslint --fix`), and has been observed stripping
+  type assertions that `tsc` needs. Always run `npm run build` *after* linting, not
+  only before.
+
+---
+
+## Contributing
+
+Issues and pull requests are welcome at
+[github.com/3bsalam-1/OpenWA-mini](https://github.com/3bsalam-1/OpenWA-mini).
+
+Before opening a PR:
+
+1. `npm run lint && npm run build && npm test` — all three green.
+2. Add tests for behaviour changes; match the injected-clock pattern above.
+3. If you touch the whatsapp-web.js adapter, read
+   [WhatsApp Web compatibility](#whatsapp-web-compatibility) first — several library
+   APIs fail *silently* on current builds, and a change that looks correct can be a
+   no-op in production. Verify against a live session, not only the test suite.
+
+---
+
+## Credits
+
+This project is a derivative of **[OpenWA](https://github.com/rmyndharis)** by
+**Yudhi Armyndharis**, reworked into a minimal OTP-focused gateway. The original MIT
+copyright is retained in [LICENSE](LICENSE) alongside the current one.
+
+| | |
+|---|---|
+| Original author | Yudhi Armyndharis |
+| Contributors | Yosef Chai |
+| Current maintainer | Ahmed Mohamed |
+
+Built on [whatsapp-web.js](https://github.com/pedroslopez/whatsapp-web.js) by Pedro S. Lopez.
+
+---
+
 ## License
 
-MIT — free for personal and commercial use.
+[MIT](LICENSE) — free for personal and commercial use.
+
+Copyright (c) 2026 Yudhi Armyndharis and OpenWA Contributors
+Copyright (c) 2026 Ahmed Mohamed and ExGate Contributors
